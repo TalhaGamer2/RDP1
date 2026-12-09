@@ -285,8 +285,11 @@ jobs:
           $tsArgs = @("up", "--authkey=$env:TS_KEY", "--hostname=gh-rdp-$env:GITHUB_RUN_ID",
                       "--accept-dns=false", "--unattended")
           $useExit = ($env:USE_EXIT_NODE -eq "true")
+          if ($useExit -and -not $env:EXIT_NODE) {
+            Write-Host "::warning::use_exit_node is on but the EXIT_NODE secret is empty. Continuing without an exit node."
+            $useExit = $false
+          }
           if ($useExit) {
-            if (-not $env:EXIT_NODE) { throw "use_exit_node is on, but the EXIT_NODE secret is empty." }
             $tsArgs += "--exit-node=$($env:EXIT_NODE)"
             $tsArgs += "--exit-node-allow-lan-access"
           }
