@@ -18,6 +18,29 @@ on:
         required: true
         default: "5"
         type: string
+      packages:
+        description: "Extra Chocolatey packages to install (space separated)"
+        required: false
+        default: "python ffmpeg 7zip"
+        type: string
+      use_exit_node:
+        description: "Send internet traffic through your home Tailscale exit node (needs EXIT_NODE secret)"
+        required: true
+        default: false
+        type: boolean
+      disable_defender:
+        description: "Turn off Defender real-time protection (faster, less safe)"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+# Starting a new session cancels the old one so you never burn minutes twice.
+concurrency:
+  group: rdp-session
+  cancel-in-progress: true
 
 jobs:
   rdp:
@@ -25,19 +48,48 @@ jobs:
     timeout-minutes: 360   # 6 hours is GitHub's hard limit for hosted runners
 
     steps:
+      - name: Start timer
+        shell: powershell
+        run: |
+          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          Add-Content -Path $env:GITHUB_ENV -Value "JOB_START=$now" -Encoding utf8
+
       - name: Configure RDP
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
           $ts = "HKLM:\System\CurrentControlSet\Control\Terminal Server"
+          $wp = "$ts\WinStations\RDP-Tcp"
           Set-ItemProperty -Path $ts -Name fDenyTSConnections -Value 0 -Force
-          Set-ItemProperty -Path "$ts\WinStations\RDP-Tcp" -Name UserAuthentication -Value 1 -Force
-          Set-ItemProperty -Path "$ts\WinStations\RDP-Tcp" -Name SecurityLayer -Value 2 -Force
+          Set-ItemProperty -Path $wp -Name UserAuthentication -Value 1 -Force
+          Set-ItemProperty -Path $wp -Name SecurityLayer -Value 2 -Force
+
+          # Session policy: never time out, keep apps running after disconnect,
+          # allow UDP transport (smoother), no wallpaper (less bandwidth),
+          # allow clipboard and drive redirection.
+          $pol = "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
+          New-Item -Path $pol -Force | Out-Null
+          $vals = @{
+            MaxIdleTime          = 0
+            MaxDisconnectionTime = 0
+            MaxConnectionTime    = 0
+            fResetBroken         = 0
+            SelectTransport      = 0
+            fDisableWallpaper    = 1
+            fDisableClip         = 0
+            fDisableCdm          = 0
+          }
+          foreach ($k in $vals.Keys) {
+            New-ItemProperty -Path $pol -Name $k -Value $vals[$k] -PropertyType DWord -Force | Out-Null
+          }
 
           # Only allow RDP from the Tailscale network (100.64.0.0/10)
-          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
-          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow `
-            protocol=TCP localport=3389 remoteip=100.64.0.0/10
+          Disable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+          foreach ($p in "TCP", "UDP") {
+            Remove-NetFirewallRule -DisplayName "RDP-Tailscale-$p" -ErrorAction SilentlyContinue
+            New-NetFirewallRule -DisplayName "RDP-Tailscale-$p" -Direction Inbound -Action Allow `
+              -Protocol $p -LocalPort 3389 -RemoteAddress "100.64.0.0/10" | Out-Null
+          }
 
           Set-Service -Name TermService -StartupType Automatic
           Restart-Service -Name TermService -Force
@@ -49,12 +101,13 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           if (-not $env:RDP_PASS) { throw "Add a repo secret named RDP_PASSWORD first." }
+          if ($env:RDP_PASS.Length -lt 12) { throw "RDP_PASSWORD must be at least 12 characters." }
 
           $sec = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
           if (Get-LocalUser -Name "rdpadmin" -ErrorAction SilentlyContinue) {
             Remove-LocalUser -Name "rdpadmin"
           }
-          New-LocalUser -Name "rdpadmin" -Password $sec -AccountNeverExpires -PasswordNeverExpires
+          New-LocalUser -Name "rdpadmin" -Password $sec -AccountNeverExpires -PasswordNeverExpires | Out-Null
           Add-LocalGroupMember -Group "Administrators" -Member "rdpadmin"
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "rdpadmin"
 
@@ -64,42 +117,195 @@ jobs:
 
       - name: Performance and no-restrictions tuning
         shell: powershell
+        env:
+          DISABLE_DEFENDER: ${{ inputs.disable_defender }}
         run: |
           $ErrorActionPreference = "SilentlyContinue"
           powercfg -setactive SCHEME_MIN
+          powercfg -change -monitor-timeout-ac 0
+          powercfg -change -standby-timeout-ac 0
+          powercfg -change -disk-timeout-ac 0
 
-          # Defender off so it doesn't block/slow your test builds (VM is throwaway)
-          Set-MpPreference -DisableRealtimeMonitoring $true
-          Set-MpPreference -DisableIOAVProtection $true
-          Set-MpPreference -DisableBehaviorMonitoring $true
+          if ($env:DISABLE_DEFENDER -eq "true") {
+            Set-MpPreference -DisableRealtimeMonitoring $true
+            Set-MpPreference -DisableIOAVProtection $true
+            Set-MpPreference -DisableBehaviorMonitoring $true
+          }
 
           foreach ($s in "SysMain","DiagTrack","WSearch","wuauserv") {
             Stop-Service $s -Force
             Set-Service $s -StartupType Disabled
           }
 
-          reg add "HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl" /v Win32PrioritySeparation /t REG_DWORD /d 26 /f
-          reg add "HKLM\SYSTEM\CurrentControlSet\Control" /v WaitToKillServiceTimeout /t REG_SZ /d 2000 /f
+          reg add "HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl" /v Win32PrioritySeparation /t REG_DWORD /d 26 /f | Out-Null
+          reg add "HKLM\SYSTEM\CurrentControlSet\Control" /v WaitToKillServiceTimeout /t REG_SZ /d 2000 /f | Out-Null
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v DisableAcrylicBackgroundOnLogon /t REG_DWORD /d 1 /f | Out-Null
+          reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Personalization" /v NoLockScreen /t REG_DWORD /d 1 /f | Out-Null
+          # Don't open Server Manager at logon (Windows Server images)
+          reg add "HKLM\SOFTWARE\Microsoft\ServerManager" /v DoNotOpenServerManagerAtLogon /t REG_DWORD /d 1 /f | Out-Null
 
-          # Visual effects for the new user profile are applied at first logon;
-          # set machine-wide equivalents
-          reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v DisableAcrylicBackgroundOnLogon /t REG_DWORD /d 1 /f
+      - name: Install Chrome and set it as default browser
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          function Find-Chrome {
+            foreach ($p in @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+                             "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe")) {
+              if (Test-Path $p) { return $p }
+            }
+            return $null
+          }
+
+          # 1) Make sure Chrome is installed (runner images usually have it already)
+          $exe = Find-Chrome
+          if (-not $exe) {
+            choco install googlechrome -y --no-progress --ignore-checksums
+            $exe = Find-Chrome
+          }
+          if (-not $exe) { throw "Chrome install failed." }
+
+          # Chrome must be registered (ChromeHTML) or the default-app import is ignored
+          if (-not (Test-Path "HKLM:\SOFTWARE\Classes\ChromeHTML")) {
+            choco install googlechrome -y --no-progress --ignore-checksums --force
+            $exe = Find-Chrome
+          }
+
+          # 2) Chrome policies: no first-run screens, no "make default" nagging
+          $gp = "HKLM:\SOFTWARE\Policies\Google\Chrome"
+          New-Item -Path $gp -Force | Out-Null
+          foreach ($k in "DefaultBrowserSettingEnabled", "PromotionalTabsEnabled", "MetricsReportingEnabled") {
+            New-ItemProperty -Path $gp -Name $k -Value 0 -PropertyType DWord -Force | Out-Null
+          }
+          $mp = @{
+            distribution = @{
+              skip_first_run_ui                         = $true
+              show_welcome_page                         = $false
+              suppress_first_run_default_browser_prompt = $true
+              import_bookmarks                          = $false
+            }
+            browser = @{ check_default_browser = $false }
+          } | ConvertTo-Json -Depth 5
+          [IO.File]::WriteAllText((Join-Path (Split-Path $exe) "master_preferences"), $mp,
+            (New-Object Text.UTF8Encoding($false)))
+
+          # 3) Default app associations: applied to rdpadmin when it logs in the first time
+          $xml = Join-Path $env:ProgramData "DefaultApps.xml"
+          $ids = "http", "https", ".htm", ".html", ".shtml", ".xht", ".xhtml"
+          $lines = @('<?xml version="1.0" encoding="UTF-8"?>', '<DefaultAssociations>')
+          foreach ($i in $ids) {
+            $lines += "  <Association Identifier=`"$i`" ProgId=`"ChromeHTML`" ApplicationName=`"Google Chrome`" />"
+          }
+          $lines += '</DefaultAssociations>'
+          [IO.File]::WriteAllLines($xml, $lines, (New-Object Text.UTF8Encoding($false)))
+
+          dism.exe /Online /Import-DefaultAppAssociations:"$xml" | Out-Null
+          if ($LASTEXITCODE -ne 0) { Write-Host "::warning::DISM default-app import returned $LASTEXITCODE" }
+
+          # Same file as a policy so it is re-applied at every logon
+          reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\System" /v DefaultAssociationsConfiguration /t REG_SZ /d "$xml" /f | Out-Null
+
+          # 4) Check what was imported (warning only, never fails the session)
+          $chk = Join-Path $env:TEMP "assoc-check.xml"
+          dism.exe /Online /Export-DefaultAppAssociations:"$chk" | Out-Null
+          if ((Test-Path $chk) -and (Select-String -Path $chk -Pattern "ChromeHTML" -Quiet)) {
+            Write-Host "Default browser: Chrome association imported OK"
+          } else {
+            Write-Host "::warning::Could not confirm Chrome as default. If needed: Settings > Apps > Default apps > Google Chrome > Set default."
+          }
+
+      - name: Install extra tools
+        shell: powershell
+        env:
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $list = $env:PACKAGES -split '[,\s]+' | Where-Object { $_ }
+          foreach ($p in $list) {
+            Write-Host "Installing $p ..."
+            choco install $p -y --no-progress
+            if ($LASTEXITCODE -notin 0, 1641, 3010) {
+              Write-Host "::warning::Package '$p' failed to install (exit $LASTEXITCODE)"
+            }
+          }
+
+      - name: Desktop shortcuts and SAVE folder
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path "C:\SAVE" -Force | Out-Null
+
+          $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+          if (-not (Test-Path $chrome)) { $chrome = "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe" }
+
+          $desk = Join-Path $env:PUBLIC "Desktop"
+          $sh = New-Object -ComObject WScript.Shell
+          function New-Shortcut([string]$Name, [string]$Target, [string]$Arguments = "") {
+            $s = $sh.CreateShortcut((Join-Path $desk "$Name.lnk"))
+            $s.TargetPath = $Target
+            if ($Arguments) { $s.Arguments = $Arguments }
+            $s.Save()
+          }
+          New-Shortcut "Google Chrome" $chrome
+          New-Shortcut "SAVE (uploaded when session ends)" "C:\SAVE"
+          New-Shortcut "STOP SESSION" "powershell.exe" '-NoProfile -WindowStyle Hidden -Command "New-Item C:\stop-session.txt -Force"'
 
       - name: Install and connect Tailscale
         shell: powershell
         env:
           TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          EXIT_NODE: ${{ secrets.EXIT_NODE }}
+          USE_EXIT_NODE: ${{ inputs.use_exit_node }}
         run: |
           $ErrorActionPreference = "Stop"
-          $installer = Join-Path $env:TEMP "tailscale-setup.exe"
-          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" -OutFile $installer
-          Start-Process -FilePath $installer -ArgumentList "/quiet" -Wait
+          if (-not $env:TS_KEY) { throw "Add a repo secret named TAILSCALE_AUTH_KEY first." }
+
+          if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
+            $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-arm64.msi"
+            $installer = Join-Path $env:TEMP "tailscale-setup.msi"
+          } else {
+            $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe"
+            $installer = Join-Path $env:TEMP "tailscale-setup.exe"
+          }
+
+          for ($i = 1; $i -le 3; $i++) {
+            try { Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing; break }
+            catch { if ($i -eq 3) { throw }; Start-Sleep -Seconds 5 }
+          }
+
+          if ($installer.EndsWith(".msi")) {
+            Start-Process msiexec.exe -ArgumentList "/i `"$installer`" /quiet /norestart" -Wait
+          } else {
+            Start-Process -FilePath $installer -ArgumentList "/quiet" -Wait
+          }
 
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
           if (-not (Test-Path $ts)) { throw "Tailscale not found." }
 
-          & $ts up --authkey="$env:TS_KEY" --hostname="gh-rdp-$env:GITHUB_RUN_ID" --accept-dns=false
-          if ($LASTEXITCODE -ne 0) { throw "Tailscale connection failed." }
+          $tsArgs = @("up", "--authkey=$env:TS_KEY", "--hostname=gh-rdp-$env:GITHUB_RUN_ID",
+                      "--accept-dns=false", "--unattended")
+          $useExit = ($env:USE_EXIT_NODE -eq "true")
+          if ($useExit) {
+            if (-not $env:EXIT_NODE) { throw "use_exit_node is on, but the EXIT_NODE secret is empty." }
+            $tsArgs += "--exit-node=$($env:EXIT_NODE)"
+            $tsArgs += "--exit-node-allow-lan-access"
+          }
+
+          $ok = $false
+          for ($i = 1; $i -le 3 -and -not $ok; $i++) {
+            & $ts @tsArgs
+            if ($LASTEXITCODE -eq 0) { $ok = $true } else { Start-Sleep -Seconds 5 }
+          }
+          if (-not $ok) { throw "Tailscale connection failed." }
+
+          # Safety net: if the exit node is offline, don't leave the runner without internet
+          if ($useExit) {
+            try { Invoke-RestMethod -Uri "https://api.ipify.org" -TimeoutSec 20 | Out-Null }
+            catch {
+              & $ts set --exit-node=
+              Write-Host "::warning::Exit node not reachable. Disabled it so the session can continue."
+            }
+          }
 
           $ip = $null
           for ($i = 1; $i -le 20 -and -not $ip; $i++) {
@@ -107,24 +313,46 @@ jobs:
             if ($c -match '^\d{1,3}(\.\d{1,3}){3}$') { $ip = $c.Trim() } else { Start-Sleep 3 }
           }
           if (-not $ip) { throw "No Tailscale IPv4 assigned." }
-          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+          Add-Content -Path $env:GITHUB_ENV -Value "TAILSCALE_IP=$ip" -Encoding utf8
 
       - name: Verify RDP
         shell: powershell
         run: |
-          $r = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue
-          if (-not $r.TcpTestSucceeded) { throw "Port 3389 not reachable." }
+          $ok = $false
+          for ($i = 1; $i -le 10 -and -not $ok; $i++) {
+            $r = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue
+            if ($r.TcpTestSucceeded) { $ok = $true } else { Start-Sleep -Seconds 3 }
+          }
+          if (-not $ok) { throw "Port 3389 not reachable." }
 
       - name: Show connection info
         shell: powershell
         run: |
           $cpu = (Get-CimInstance Win32_Processor | Measure-Object NumberOfLogicalProcessors -Sum).Sum
           $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+
+          $net = "unknown"
+          try {
+            $i = Invoke-RestMethod -Uri "https://ipinfo.io/json" -TimeoutSec 20
+            $net = "$($i.ip)  ($($i.org), $($i.city))"
+          } catch {
+            try { $net = Invoke-RestMethod -Uri "https://api.ipify.org" -TimeoutSec 20 } catch {}
+          }
+
+          $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+          if (-not (Test-Path $chrome)) { $chrome = "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe" }
+          $cv = if (Test-Path $chrome) { (Get-Item $chrome).VersionInfo.ProductVersion } else { "not found" }
+
           Write-Host "=============================================="
+          Write-Host " READY"
           Write-Host " Address : $env:TAILSCALE_IP : 3389"
           Write-Host " Username: rdpadmin"
           Write-Host " Password: (your RDP_PASSWORD secret)"
           Write-Host " Specs   : $cpu vCPU / $ram GB RAM"
+          Write-Host " Chrome  : $cv (default browser)"
+          Write-Host " Internet exits from: $net"
+          Write-Host " Save files in C:\SAVE to get them back as an artifact"
+          Write-Host " End early: double-click STOP SESSION on the desktop"
           Write-Host "=============================================="
 
       - name: Keep alive
@@ -132,6 +360,48 @@ jobs:
         env:
           HOURS: ${{ inputs.hours }}
         run: |
-          $end = (Get-Date).AddHours([math]::Min([double]$env:HOURS, 5.5))
-          Write-Host "Session ends at $end. Cancel the workflow to stop earlier."
-          while ((Get-Date) -lt $end) { Start-Sleep -Seconds 60 }
+          $h = 0.0
+          if (-not [double]::TryParse($env:HOURS, [ref]$h)) { $h = 5 }
+          $h = [math]::Max(0.25, [math]::Min($h, 5.5))
+
+          # Counted from job start, so setup time is included and 6h is never exceeded
+          $start = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:JOB_START).UtcDateTime
+          $end = $start.AddHours($h)
+          $stop = "C:\stop-session.txt"
+          Remove-Item $stop -Force -ErrorAction SilentlyContinue
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          Write-Host "Session ends at $end UTC. Cancel the workflow or use STOP SESSION to end earlier."
+          $tick = 0
+          while ((Get-Date).ToUniversalTime() -lt $end) {
+            if (Test-Path $stop) { Write-Host "Stop file found. Ending session."; break }
+            Start-Sleep -Seconds 30
+            $tick++
+            if ($tick % 10 -eq 0) {
+              # every 5 minutes: make sure RDP and Tailscale are still healthy
+              if ((Get-Service TermService).Status -ne "Running") { Start-Service TermService }
+              & $ts status | Out-Null
+              if ($LASTEXITCODE -ne 0) { Write-Host "::warning::Tailscale status check failed" }
+            }
+            if ($tick % 30 -eq 0) {
+              $left = [math]::Round(($end - (Get-Date).ToUniversalTime()).TotalMinutes)
+              Write-Host "Time left: about $left minutes"
+            }
+          }
+
+      - name: Upload saved files
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: saved-files-${{ github.run_id }}
+          path: 'C:\SAVE\**'
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Tailscale logout
+        if: always()
+        shell: powershell
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          if (Test-Path $ts) { & $ts logout }
